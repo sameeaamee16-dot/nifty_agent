@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dhan NIFTY Agent — Live Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0b0d10; --panel: #14171c; --border: #262b33; --text: #e7e9ec; --sub: #8a929e;
+    --green: #1D9E75; --red: #D85A30; --amber: #BA7517; --blue: #3B82F6;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family: -apple-system, Segoe UI, Roboto, sans-serif; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 20px; }
+  h1 { font-size: 20px; margin: 0 0 2px; }
+  .sub { color: var(--sub); font-size: 13px; margin-bottom: 16px; }
+  .badges { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
+  .badge { padding:4px 10px; border-radius:999px; font-size:12px; border:1px solid var(--border); background:var(--panel); }
+  .badge.success { color: var(--green); border-color: var(--green); }
+  .badge.danger { color: var(--red); border-color: var(--red); }
+  .badge.warning { color: var(--amber); border-color: var(--amber); }
+  .grid { display:grid; grid-template-columns: repeat(4,1fr); gap:10px; margin-bottom:16px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:12px; }
+  .card .l { font-size:11px; color:var(--sub); margin-bottom:4px; }
+  .card .v { font-size:20px; font-weight:600; }
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:16px; }
+  .panel h2 { font-size:13px; margin:0 0 10px; color:var(--sub); font-weight:500; }
+  .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+  button { background:var(--blue); color:#fff; border:none; border-radius:8px; padding:9px 16px; font-size:13px; cursor:pointer; }
+  button.stop { background:var(--red); }
+  select { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px; font-size:13px; }
+  table { width:100%; border-collapse: collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
+  th { color:var(--sub); font-weight:500; font-size:11px; text-transform:uppercase; }
+  .thought { padding:6px 0; border-bottom:1px solid var(--border); font-size:12.5px; }
+  .thought .t { color:var(--sub); margin-right:8px; }
+  .thought.trade { color: var(--green); }
+  .thought.risk { color: var(--amber); }
+  .pos { color: var(--green); } .neg { color: var(--red); }
+  canvas { max-height: 220px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Dhan NIFTY Options Agent</h1>
+  <div class="sub" id="subline">connecting…</div>
+  <div class="badges" id="badges"></div>
+
+  <div class="controls">
+    <button id="startBtn">▶ Start Agent</button>
+    <button id="stopBtn" class="stop">■ Stop Agent</button>
+    <select id="modeSel">
+      <option value="conservative">Conservative</option>
+      <option value="moderate">Moderate</option>
+      <option value="aggressive">Aggressive</option>
+    </select>
+  </div>
+
+  <div class="grid" id="stats"></div>
+
+  <div class="panel">
+    <h2>NIFTY 50 — live</h2>
+    <canvas id="chart"></canvas>
+  </div>
+
+  <div class="panel">
+    <h2>Open Positions</h2>
+    <table id="posTable">
+      <thead><tr><th>Strategy</th><th>Leg</th><th>Strike</th><th>Entry</th><th>LTP</th><th>Qty</th><th>Unrealized</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div id="noPos" class="sub" style="padding-top:8px;">No open positions</div>
+  </div>
+
+  <div class="panel">
+    <h2>Trade History <span id="pnlCheck" style="font-weight:400;"></span></h2>
+    <table id="historyTable">
+      <thead><tr><th>Closed</th><th>Strategy</th><th>Leg</th><th>Strike</th><th>Entry</th><th>Exit</th><th>Reason</th><th>Realized</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div id="noHistory" class="sub" style="padding-top:8px;">No closed trades yet</div>
+  </div>
+
+  <div class="panel">
+    <h2>Agent thought stream</h2>
+    <div id="thoughts"></div>
+  </div>
+</div>
+
+<script>
+const chartCtx = document.getElementById('chart').getContext('2d');
+const chart = new Chart(chartCtx, {
+  type: 'line',
+  data: { labels: [], datasets: [{ label: 'NIFTY', data: [], borderColor: '#3B82F6', borderWidth: 1.5, pointRadius: 0, tension: 0.15 }] },
+  options: {
+    responsive: true, animation: false,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { display: false },
+      y: { ticks: { color: '#8a929e' }, grid: { color: '#262b33' } }
+    }
+  }
+});
+
+function badge(text, cls) { return `<span class="badge ${cls||''}">${text}</span>`; }
+
+async function poll() {
+  try {
+    const res = await fetch('/api/state');
+    const s = await res.json();
+    render(s);
+    loadHistory();
+  } catch (e) {
+    document.getElementById('subline').textContent = 'Cannot reach local server — is server.py still running?';
+  }
+  setTimeout(poll, 3000);
+}
+
+async function loadHistory() {
+  try {
+    const [trades, check] = await Promise.all([
+      fetch('/api/trades?limit=50').then(r => r.json()),
+      fetch('/api/pnl-check').then(r => r.json()),
+    ]);
+    const closed = trades.filter(t => t.status === 'CLOSED');
+    const tbody = document.querySelector('#historyTable tbody');
+    if (closed.length) {
+      document.getElementById('noHistory').style.display = 'none';
+      tbody.innerHTML = closed.map(t => `
+        <tr>
+          <td>${(t.closed_at || '').replace('T', ' ').slice(0, 19)}</td>
+          <td>${t.strategy}</td>
+          <td>${t.leg_side}</td>
+          <td>${t.opt_type}${t.strike}</td>
+          <td>${Number(t.entry).toFixed(2)}</td>
+          <td>${t.exit_ltp != null ? Number(t.exit_ltp).toFixed(2) : '—'}</td>
+          <td>${t.exit_reason || ''}</td>
+          <td class="${t.realized >= 0 ? 'pos' : 'neg'}">₹${Number(t.realized).toFixed(2)}</td>
+        </tr>`).join('');
+    } else {
+      document.getElementById('noHistory').style.display = 'block';
+      tbody.innerHTML = '';
+    }
+    const el = document.getElementById('pnlCheck');
+    if (check && typeof check.db_total === 'number') {
+      el.textContent = check.match
+        ? `(✓ DB total ₹${check.db_total.toFixed(2)} matches dashboard)`
+        : `(⚠ DB total ₹${check.db_total.toFixed(2)} vs dashboard ₹${check.engine_total.toFixed(2)} — mismatch, restart may have reset one)`;
+      el.style.color = check.match ? '#8a929e' : '#BA7517';
+    }
+  } catch (e) {
+    // history panel is best-effort; don't break the main dashboard poll over it
+  }
+}
+
+function render(s) {
+  document.getElementById('subline').textContent =
+    `${s.paper_trading ? 'PAPER TRADING' : 'LIVE TRADING'} · Mode: ${s.mode} · Market: ${s.market_status}`;
+
+  const badges = [];
+  badges.push(badge(s.market_status === 'open' ? '● Open' : '○ ' + s.market_status, s.market_status === 'open' ? 'success' : 'warning'));
+  badges.push(badge(s.running ? '🤖 Agent ON' : '⏸ Agent OFF', s.running ? 'success' : ''));
+  badges.push(badge(s.paper_trading ? 'PAPER' : 'LIVE ORDERS', s.paper_trading ? '' : 'danger'));
+  document.getElementById('badges').innerHTML = badges.join('');
+
+  const d = s.decision;
+  const stats = [
+    { l: 'NIFTY Spot', v: s.price ? '₹' + s.price.toFixed(2) : '—' },
+    { l: 'RSI', v: d ? d.rsi.toFixed(1) : '—' },
+    { l: 'Agent Signal', v: d ? d.action : '—', cls: d && d.action === 'BUY' ? 'pos' : d && d.action === 'SELL' ? 'neg' : '' },
+    { l: 'Realized Today', v: '₹' + s.realized_today.toFixed(2), cls: s.realized_today >= 0 ? 'pos' : 'neg' },
+  ];
+  document.getElementById('stats').innerHTML = stats.map(c =>
+    `<div class="card"><div class="l">${c.l}</div><div class="v ${c.cls||''}">${c.v}</div></div>`).join('');
+
+  if (s.prices && s.prices.length) {
+    chart.data.labels = s.prices.map((_, i) => i);
+    chart.data.datasets[0].data = s.prices;
+    chart.update('none');
+  }
+
+  const tbody = document.querySelector('#posTable tbody');
+  if (s.positions.length) {
+    document.getElementById('noPos').style.display = 'none';
+    tbody.innerHTML = s.positions.map(p => `
+      <tr>
+        <td>${p.strategy}</td>
+        <td>${p.leg_side}</td>
+        <td>${p.opt_type}${p.strike}</td>
+        <td>${p.entry}</td>
+        <td>${p.ltp}</td>
+        <td>${p.qty}</td>
+        <td class="${p.unrealized >= 0 ? 'pos' : 'neg'}">₹${p.unrealized.toFixed(2)}</td>
+      </tr>`).join('');
+  } else {
+    document.getElementById('noPos').style.display = 'block';
+    tbody.innerHTML = '';
+  }
+
+  document.getElementById('thoughts').innerHTML = s.thoughts.slice().reverse().map(t =>
+    `<div class="thought ${t.kind}"><span class="t">${t.t}</span>${t.msg}</div>`).join('');
+
+  document.getElementById('modeSel').value = s.mode;
+}
+
+document.getElementById('startBtn').onclick = () => fetch('/api/start', { method: 'POST' });
+document.getElementById('stopBtn').onclick = () => fetch('/api/stop', { method: 'POST' });
+document.getElementById('modeSel').onchange = (e) =>
+  fetch('/api/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: e.target.value }) });
+
+poll();
+</script>
+</body>
+</html>
